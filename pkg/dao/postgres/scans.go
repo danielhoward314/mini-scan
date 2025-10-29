@@ -35,6 +35,8 @@ func (s *scans) Upsert(ctx context.Context, scan *dao.Scan) error {
 		scan.Ip,
 		scan.Port,
 		scan.Service,
+		scan.Response,
+		scan.Timestamp,
 	)
 	if err != nil {
 		return err

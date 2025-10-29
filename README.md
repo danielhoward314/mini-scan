@@ -20,7 +20,7 @@ Run the `postgres` container:
 docker compose up -d postgres
 ```
 
-To create a database:
+To create a database (the application's environment variables assume the name `mini_scan`):
 
 ```shell
 docker compose run --rm cli create db <name>
@@ -65,6 +65,30 @@ docker exec -it postgres psql -U postgres postgres
 
 ```shell
 docker compose up
+```
+
+## Manual Testing
+
+Exec into the `postgres` container:
+
+```shell
+docker exec -it postgres psql -U postgres postgres
+\c mini_scan
+```
+
+Spot-checking rows:
+
+```sql
+SELECT * from scans;
+```
+
+Ensuring no duplicate rows of ip, port, service combinations:
+
+```sql
+SELECT
+    COUNT(*) AS total_rows,
+    COUNT(DISTINCT ip || ':' || port || ':' || service) AS distinct_rows
+FROM scans;
 ```
 
 ## Run Unit Tests

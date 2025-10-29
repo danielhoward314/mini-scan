@@ -6,7 +6,8 @@ CREATE TABLE scans (
   ip INET NOT NULL,
   port INTEGER NOT NULL,
   service TEXT NOT NULL,
-  last_seen TIMESTAMPTZ NOT NULL DEFAULT now()
+  response TEXT NOT NULL,
+  last_scanned TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE UNIQUE INDEX uq_scan_target ON scans (ip, port, service);

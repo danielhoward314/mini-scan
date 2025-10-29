@@ -4,10 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
 	"os"
+	"os/signal"
+	"sync"
+	"syscall"
 	"time"
 
 	"cloud.google.com/go/pubsub"
@@ -19,6 +23,11 @@ import (
 	"github.com/danielhoward314/mini-scan/pkg/scanning"
 )
 
+const (
+	WorkerCount = 10
+	QueueSize   = 100
+)
+
 func main() {
 	cfg, err := config.GetConfigIngester()
 	if err != nil {
@@ -27,6 +36,7 @@ func main() {
 	if cfg == nil {
 		log.Fatal("invalid configuration")
 	}
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	}))
@@ -40,53 +50,112 @@ func main() {
 	defer db.Close()
 
 	var datastore *dao.Datastore
-
 	switch cfg.DriverName {
 	case "postgres":
 		datastore = postgres.NewDatastore(db)
 	default:
 		log.Fatal("invalid database driver")
 	}
-
 	if datastore == nil {
 		log.Fatal("invalid datastore implementation")
 	}
 
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	// background goroutine to receive OS signals to shut down
+	go func() {
+		<-sigCh
+		logger.Info("shutdown signal received")
+		// context cancellation propagates to `Receive`
+		// causing it to stop blocking
+		cancel()
+	}()
 
 	client, err := pubsub.NewClient(ctx, cfg.PubSubProjectId)
 	if err != nil {
-		log.Fatal("Error connecting to the postgres:", err)
+		log.Fatal("Error connecting to Pub/Sub:", err)
 	}
+	defer client.Close()
 
 	subscription := client.Subscription(cfg.PubSubSubscription)
+	subscription.ReceiveSettings.NumGoroutines = 1
+	subscription.ReceiveSettings.MaxOutstandingMessages = QueueSize
 
-	for range time.Tick(time.Second) {
-		err := subscription.Receive(ctx, func(ctx context.Context, message *pubsub.Message) {
-			fmt.Println(message.Attributes)
-			fmt.Println(message.Data)
-			fmt.Println(message.ID)
-			fmt.Println(message.OrderingKey)
-			fmt.Println(message.PublishTime)
+	// create a worker pool of goroutines to process messages
+	// use wait group to allow workers to drain messages on shutdown
+	jobs := make(chan *pubsub.Message, QueueSize)
+	var wg sync.WaitGroup
+	for i := 0; i < WorkerCount; i++ {
+		wg.Add(1)
+		go worker(ctx, i, jobs, datastore, logger, &wg)
+	}
+
+	// `Receive` blocks until context is canceled or a non-retryable error occurs
+	err = subscription.Receive(ctx, func(ctx context.Context, msg *pubsub.Message) {
+		select {
+		case jobs <- msg:
+		case <-ctx.Done():
+			msg.Nack()
+		}
+	})
+
+	if err != nil && !errors.Is(err, context.Canceled) {
+		logger.Error("subscription.Receive failed", "error", err)
+	}
+
+	// tell workers to drain by closing the jobs channel
+	close(jobs)
+	// wait for them to finish draining
+	wg.Wait()
+	logger.Info("all workers exited, shutting down")
+}
+
+func worker(ctx context.Context, id int, jobs <-chan *pubsub.Message, datastore *dao.Datastore, logger *slog.Logger, wg *sync.WaitGroup) {
+	// make sure wait group decrements when we exit the infinite loop
+	defer wg.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			logger.Info("worker shutting down", "id", id)
+			return
+		case msg, ok := <-jobs:
+			if !ok {
+				logger.Info("job channel closed", "id", id)
+				return
+			}
+
 			var scan scanning.Scan
-			err := json.Unmarshal(message.Data, &scan)
-			if err != nil {
-				log.Fatal(err.Error())
+			if err := json.Unmarshal(msg.Data, &scan); err != nil {
+				logger.Error("failed to unmarshal scan", "error", err)
+				msg.Nack()
+				continue
 			}
-			fmt.Println(scan)
-			err = datastore.Scans.Upsert(ctx, &dao.Scan{
-				Ip:          scan.Ip,
-				Port:        scan.Port,
-				Service:     scan.Service,
-				Timestamp:   scan.Timestamp,
-				DataVersion: scan.DataVersion,
-			})
+
+			responseStr, err := scan.NormalizeResponse()
 			if err != nil {
-				log.Fatal(err.Error())
+				logger.Error("normalize failed", "error", err)
+				msg.Nack()
+				continue
 			}
-		})
-		if err != nil {
-			log.Fatal(err.Error())
+
+			daoScan := &dao.Scan{
+				Ip:        scan.Ip,
+				Port:      scan.Port,
+				Service:   scan.Service,
+				Timestamp: time.Unix(scan.Timestamp, 0).UTC(),
+				Response:  responseStr,
+			}
+
+			if err := datastore.Scans.Upsert(ctx, daoScan); err != nil {
+				logger.Error("upsert failed", "error", err)
+				msg.Nack()
+				continue
+			}
+
+			msg.Ack()
 		}
 	}
 }
