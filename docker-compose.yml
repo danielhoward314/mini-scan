@@ -1,0 +1,78 @@
+version: '3'
+services:
+
+  # Starts the P/S emulator
+  pubsub:
+    entrypoint: gcloud beta emulators pubsub start --project test-project --host-port 0.0.0.0:8085
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://pubsub:8085"]
+      interval: 5s
+      timeout: 10s
+      retries: 3
+    image: gcr.io/google.com/cloudsdktool/cloud-sdk:316.0.0-emulators
+    ports:
+      - "8085:8085"
+
+  # Creates a topic
+  mk-topic:
+    command: PUT http://pubsub:8085/v1/projects/test-project/topics/scan-topic
+    depends_on:
+      pubsub:
+        condition: service_healthy
+    image: alpine/httpie
+
+  # Creates a subscription
+  mk-subscription:
+    command: PUT http://pubsub:8085/v1/projects/test-project/subscriptions/scan-sub topic=projects/test-project/topics/scan-topic --ignore-stdin 
+    depends_on:
+      mk-topic:
+        condition: service_completed_successfully
+    image: alpine/httpie
+
+  postgres:
+    container_name: postgres
+    image: postgres:17
+    ports:
+      - "5432:5432"
+    volumes:
+      - $HOME/docker/volumes/postgres:/var/lib/postgresql/data
+
+  cli:
+    build:
+      context: .
+      target: cli
+      dockerfile: Dockerfile
+    container_name: mini-scan-cli
+    depends_on:
+      - postgres
+    env_file:
+      - env/cli
+    volumes:
+      - ./cmd/cli/commands/migrations:/migrations
+
+  # Runs the "ingester"
+  ingester:
+    build:
+      context: .
+      target: ingester
+      dockerfile: Dockerfile
+    container_name: mini-scan-ingester
+    depends_on:
+      mk-subscription:
+        condition: service_completed_successfully
+    env_file:
+      - env/ingester
+
+
+  # Runs the "scanner"
+  scanner:
+    build:
+      context: .
+      target: scanner
+      dockerfile: Dockerfile
+    container_name: mini-scan-scanner
+    depends_on:
+      mk-topic:
+        condition: service_completed_successfully
+    env_file:
+      - env/scanner
